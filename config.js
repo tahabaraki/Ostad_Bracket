@@ -10,7 +10,7 @@
  *   - در مرورگر عادی توی localStorage ذخیره می‌کنه و دکمه دانلود دیتاست (JSON و CSV) همیشه فعاله.
  */
 window.APP_CONFIG = {
-  API_URL: "https://script.google.com/macros/s/AKfycbytnU_wiXp75FupGvjJfOE7TyyO7RZD-LcQy4o9NhcMVD3FJF6j565yY7M4btpl_rw/exec",
+  API_URL: "https://script.google.com/macros/s/AKfycbyJirGg6zsNQx0dYhCfyPnKfllLKTiEQWu3JDNLS3w7wo57KYTj7_OA9HFBRO-6Wg/exec",
 
   // جملات طنزآمیز هنگام حذف شدن هر استاد
   ELIMINATION_QUIPS: [

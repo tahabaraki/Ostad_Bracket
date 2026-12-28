@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>مسابقه محبوبیت اساتید برق امیرکبیر</title>
+  <meta name="description" content="تورنمنت حذفی اساتید دانشکده مهندسی برق دانشگاه صنعتی امیرکبیر — در هر مرحله استاد محبوب‌تر را انتخاب کن و رتبه‌بندی کلی را ببین!">
+  <meta name="theme-color" content="#0B0F0C">
+
+  <!-- Open Graph (پیش‌نمایش تمیز در تلگرام و شبکه‌های اجتماعی) -->
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="fa_IR">
+  <meta property="og:title" content="مسابقه محبوبیت اساتید برق امیرکبیر 🏆">
+  <meta property="og:description" content="تورنمنت حذفی ۵۶ استاد دانشکده برق پلی‌تکنیک — قهرمان تو کیه؟">
+
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <main id="app"></main>
+
+  <!-- افکت بامزه‌ی غیرمزاحم هنگام حذف استاد -->
+  <div id="elimToast" class="elim-toast" aria-live="polite"></div>
+
+  <!-- دیالوگ تأیید پاک‌سازی دیتاست محلی (استاندارد native dialog) -->
+  <dialog id="resetDialog" aria-labelledby="resetDialogTitle" closedby="any">
+    <h2 id="resetDialogTitle">پاک کردن دیتاست محلی؟</h2>
+    <p>تمام دوره‌ها و رتبه‌بندی‌های ذخیره‌شده در این مرورگر پاک می‌شوند و قابل بازگشت نیستند. قبلش می‌تونی از دکمه‌ی دانلود خروجی JSON یا CSV بگیری.</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn ghost sm" autofocus>انصراف</button>
+      <button type="submit" value="confirm" class="btn danger sm">بله، پاک کن</button>
+    </form>
+  </dialog>
+
+  <script src="./config.js"></script>
+  <script src="./professors.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

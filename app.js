@@ -11,6 +11,14 @@
 
   const LS_DATASET_KEY = 'aut_ee_bracket_dataset_v2';
   const LS_SOUND_KEY = 'aut_ee_bracket_sound_v1';
+  const LS_PROGRESS_KEY = 'aut_ee_bracket_progress_v1';
+  const LS_VOTER_KEY = 'aut_ee_bracket_voter_v1';
+  const COOKIE_VOTED_NAME = 'aut_ee_voted_v1';
+  const IDB_NAME = 'aut_ee_bracket_idb_v1';
+  const IDB_STORE = 'meta';
+
+  let cachedVoterMeta = null;
+  let cachedFpHash = null;
 
   let state = null;
   let toastTimer = null;
@@ -103,6 +111,214 @@
     return 'run-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9);
   }
 
+  // ---------------- anti-duplicate lock (localStorage + cookie + IndexedDB + fingerprint) ----------------
+
+  function readCookie(name) {
+    try {
+      const m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/[.$?*|{}()[\]\\/+^]/g, '\\$&') + '=([^;]*)'));
+      return m ? decodeURIComponent(m[1]) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeCookie(name, value, days) {
+    try {
+      const maxAge = days * 86400;
+      document.cookie = `${name}=${encodeURIComponent(value)}; max-age=${maxAge}; path=/; SameSite=Lax`;
+    } catch {
+      // ignore cookie errors (e.g., file://)
+    }
+  }
+
+  function openVoterDb() {
+    return new Promise((resolve) => {
+      if (!window.indexedDB) return resolve(null);
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbGet(key) {
+    const db = await openVoterDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbSet(key, val) {
+    const db = await openVoterDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(val, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  async function sha256Hex(str) {
+    try {
+      if (window.crypto && crypto.subtle && typeof TextEncoder !== 'undefined') {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+        return Array.from(new Uint8Array(buf))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+      }
+    } catch {
+      // fallback below
+    }
+    // FNV-1a 64-bit fallback (for non-secure file:// contexts)
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+    }
+    return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+  }
+
+  async function computeDeviceFingerprint() {
+    if (cachedFpHash) return cachedFpHash;
+    let canvasSig = '';
+    try {
+      const c = document.createElement('canvas');
+      c.width = 240;
+      c.height = 48;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.textBaseline = 'top';
+        ctx.font = '15px Vazirmatn, Tahoma, sans-serif';
+        ctx.fillStyle = '#7CFF00';
+        ctx.fillRect(6, 4, 90, 20);
+        ctx.fillStyle = '#0B0F0C';
+        ctx.fillText('AUT-EE-56-امیرکبیر', 10, 8);
+        ctx.strokeStyle = '#FF4D5A';
+        ctx.beginPath();
+        ctx.arc(185, 24, 14, 0, Math.PI * 1.6);
+        ctx.stroke();
+        canvasSig = c.toDataURL().slice(-120);
+      }
+    } catch {
+      canvasSig = 'no-canvas';
+    }
+
+    let glSig = '';
+    try {
+      const c = document.createElement('canvas');
+      const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+      if (gl) {
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        const vendor = dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR);
+        const renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+        glSig = `${vendor}|${renderer}`;
+      }
+    } catch {
+      glSig = 'no-gl';
+    }
+
+    const tz = (() => {
+      try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      } catch {
+        return '';
+      }
+    })();
+
+    const raw = [
+      navigator.platform || '',
+      navigator.language || '',
+      Array.isArray(navigator.languages) ? navigator.languages.join(',') : '',
+      `${screen.width}x${screen.height}x${screen.colorDepth}`,
+      String(window.devicePixelRatio || 1),
+      String(navigator.hardwareConcurrency || 0),
+      String(navigator.deviceMemory || 0),
+      String(navigator.maxTouchPoints || 0),
+      tz,
+      glSig,
+      canvasSig,
+    ].join('||');
+
+    cachedFpHash = (await sha256Hex(raw)).slice(0, 32);
+    return cachedFpHash;
+  }
+
+  async function loadVoterMeta() {
+    if (cachedVoterMeta) return cachedVoterMeta;
+    let lsMeta = null;
+    try {
+      const raw = localStorage.getItem(LS_VOTER_KEY);
+      if (raw) lsMeta = JSON.parse(raw);
+    } catch {
+      // ignore
+    }
+    const idbMeta = await idbGet('voter');
+    const cookieVal = readCookie(COOKIE_VOTED_NAME);
+
+    const clientId =
+      (lsMeta && lsMeta.clientId) ||
+      (idbMeta && idbMeta.clientId) ||
+      (cookieVal && cookieVal.startsWith('cid:') ? cookieVal.slice(4).split('|')[0] : null) ||
+      makeUuid();
+
+    const hasVoted = Boolean(
+      (lsMeta && lsMeta.hasVoted) ||
+        (idbMeta && idbMeta.hasVoted) ||
+        (cookieVal && cookieVal.includes('|voted=1'))
+    );
+    const votedAt = (lsMeta && lsMeta.votedAt) || (idbMeta && idbMeta.votedAt) || null;
+    const votedChampion = (lsMeta && lsMeta.votedChampion) || (idbMeta && idbMeta.votedChampion) || null;
+
+    cachedVoterMeta = { clientId, hasVoted, votedAt, votedChampion };
+    await persistVoterMeta(cachedVoterMeta);
+    return cachedVoterMeta;
+  }
+
+  async function persistVoterMeta(meta) {
+    cachedVoterMeta = meta;
+    try {
+      localStorage.setItem(LS_VOTER_KEY, JSON.stringify(meta));
+    } catch {
+      // ignore
+    }
+    writeCookie(COOKIE_VOTED_NAME, `cid:${meta.clientId}|voted=${meta.hasVoted ? '1' : '0'}`, 180);
+    await idbSet('voter', meta);
+  }
+
+  async function markSeriousVoted(champion) {
+    const meta = await loadVoterMeta();
+    await persistVoterMeta({
+      clientId: meta.clientId,
+      hasVoted: true,
+      votedAt: new Date().toISOString(),
+      votedChampion: champion || meta.votedChampion || null,
+    });
+  }
+
   // ---------------- balanced bye seeding ----------------
   // هرگز null در برابر null نمی‌افتد و هر استاد حداکثر ۱ بار (فقط دور اول) بای می‌گیرد.
 
@@ -171,7 +387,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       elimToast.classList.remove('show');
-    }, 3200);
+    }, 3800);
   }
 
   function animateCardElimination(winnerId, loserId, loserName, quip, onDone) {
@@ -308,12 +524,6 @@
   }
 
   async function saveSeriousRun(run) {
-    // همیشه نسخه لوکال رو هم ذخیره می‌کنیم تا کاربر بتونه دیتاست رو دانلود کنه
-    const local = readLocalDataset();
-    local.runs.push(run);
-    mergeRunIntoLeaderboard(local.leaderboard, run);
-    writeLocalDataset(local);
-
     const mode = getStorageMode();
     if (mode === 'api') {
       try {
@@ -324,13 +534,38 @@
         });
         const data = await res.json();
         if (data && data.ok) {
+          // نسخه محلی را هم پس از تأیید سرور ذخیره می‌کنیم
+          const local = readLocalDataset();
+          local.runs.push(run);
+          mergeRunIntoLeaderboard(local.leaderboard, run);
+          writeLocalDataset(local);
           return { ok: true, leaderboard: data.leaderboard, totalRuns: data.totalRuns, source: 'api' };
+        }
+        if (data && data.error) {
+          const cur = await fetchLeaderboard();
+          return {
+            ok: false,
+            error: data.error,
+            leaderboard: cur.leaderboard,
+            totalRuns: cur.totalRuns,
+            source: 'api-rejected',
+          };
         }
       } catch (e) {
         console.error('API submit failed', e);
       }
+      // خطای شبکه — ذخیره موقت در مرورگر
+      const local = readLocalDataset();
+      local.runs.push(run);
+      mergeRunIntoLeaderboard(local.leaderboard, run);
+      writeLocalDataset(local);
       return { ok: false, leaderboard: local.leaderboard, totalRuns: local.runs.length, source: 'local-fallback' };
     }
+
+    const local = readLocalDataset();
+    local.runs.push(run);
+    mergeRunIntoLeaderboard(local.leaderboard, run);
+    writeLocalDataset(local);
 
     if (mode === 'claude') {
       try {
@@ -345,6 +580,67 @@
     }
 
     return { ok: true, leaderboard: local.leaderboard, totalRuns: local.runs.length, source: 'local' };
+  }
+
+  // ---------------- autosave in-progress game ----------------
+
+  function saveProgress() {
+    if (!state || state.champion) return;
+    try {
+      const payload = {
+        mode: state.mode,
+        players: state.players,
+        size: state.size,
+        roundCount: state.roundCount,
+        rounds: state.rounds,
+        currentRound: state.currentRound,
+        currentPlayers: state.currentPlayers,
+        matchesThisRound: state.matchesThisRound,
+        pendingIndex: state.pendingIndex,
+        eliminationRound: state.eliminationRound,
+        matchLog: state.matchLog,
+        history: state.history.slice(-10),
+        totalMatches: state.totalMatches,
+        decidedMatches: state.decidedMatches,
+        startedAt: state.startedAt,
+        totalThinkMs: state.totalThinkMs || 0,
+        fastClickCount: state.fastClickCount || 0,
+        savedAt: Date.now(),
+      };
+      localStorage.setItem(LS_PROGRESS_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function readProgress() {
+    try {
+      const raw = localStorage.getItem(LS_PROGRESS_KEY);
+      if (!raw) return null;
+      const p = JSON.parse(raw);
+      if (
+        !p ||
+        (p.mode !== 'serious' && p.mode !== 'fun') ||
+        !Array.isArray(p.currentPlayers) ||
+        typeof p.decidedMatches !== 'number' ||
+        p.decidedMatches <= 0 ||
+        p.decidedMatches >= p.totalMatches ||
+        p.totalMatches !== PROFESSORS.length - 1
+      ) {
+        return null;
+      }
+      return p;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearProgress() {
+    try {
+      localStorage.removeItem(LS_PROGRESS_KEY);
+    } catch {
+      // ignore
+    }
   }
 
   // ---------------- dataset export (JSON / CSV) ----------------
@@ -416,10 +712,17 @@
       eliminationRound: Object.assign({}, s.eliminationRound),
       matchLog: s.matchLog.slice(),
       decidedMatches: s.decidedMatches,
+      totalThinkMs: s.totalThinkMs || 0,
+      fastClickCount: s.fastClickCount || 0,
     };
   }
 
   function newGame(mode) {
+    if (mode === 'serious' && cachedVoterMeta && cachedVoterMeta.hasVoted) {
+      renderStart();
+      return;
+    }
+    clearProgress();
     const names = PROFESSORS.map((p) => p.name);
     const { slots, size } = buildInitialSlots(names);
     state = {
@@ -439,6 +742,47 @@
       totalMatches: names.length - 1,
       decidedMatches: 0,
       activePair: null,
+      startedAt: Date.now(),
+      matchShownAt: Date.now(),
+      totalThinkMs: 0,
+      fastClickCount: 0,
+    };
+    saveProgress();
+    step();
+  }
+
+  function resumeSavedGame() {
+    const saved = readProgress();
+    if (!saved) {
+      renderStart();
+      return;
+    }
+    if (saved.mode === 'serious' && cachedVoterMeta && cachedVoterMeta.hasVoted) {
+      clearProgress();
+      renderStart();
+      return;
+    }
+    state = {
+      mode: saved.mode,
+      players: saved.players,
+      size: saved.size,
+      roundCount: saved.roundCount,
+      rounds: saved.rounds || [],
+      currentRound: saved.currentRound || 0,
+      currentPlayers: saved.currentPlayers,
+      matchesThisRound: saved.matchesThisRound || [],
+      pendingIndex: saved.pendingIndex || 0,
+      champion: null,
+      eliminationRound: saved.eliminationRound || {},
+      matchLog: saved.matchLog || [],
+      history: Array.isArray(saved.history) ? saved.history : [],
+      totalMatches: saved.totalMatches,
+      decidedMatches: saved.decidedMatches,
+      activePair: null,
+      startedAt: saved.startedAt || Date.now(),
+      matchShownAt: Date.now(),
+      totalThinkMs: saved.totalThinkMs || 0,
+      fastClickCount: saved.fastClickCount || 0,
     };
     step();
   }
@@ -477,11 +821,16 @@
 
   function choose(winner, p1, p2, skipped) {
     if (isAnimatingChoice) return;
+    const thinkMs = Math.max(0, Date.now() - (state.matchShownAt || Date.now()));
     const loser = winner === p1 ? p2 : p1;
     const quips = CONFIG.ELIMINATION_QUIPS || ['حذف شد!'];
+    const customQuip =
+      !skipped && CONFIG.PROFESSOR_QUIPS && typeof CONFIG.PROFESSOR_QUIPS[loser] === 'string'
+        ? CONFIG.PROFESSOR_QUIPS[loser].trim()
+        : '';
     const quip = skipped
       ? 'ناشناخته رد شد!'
-      : quips[Math.floor(Math.random() * quips.length)];
+      : customQuip || quips[Math.floor(Math.random() * quips.length)];
 
     const winnerId = winner === p1 ? 'p1' : 'p2';
     const loserId = winner === p1 ? 'p2' : 'p1';
@@ -491,6 +840,8 @@
 
     animateCardElimination(winnerId, loserId, loser, skipped ? 'رد شد!' : 'حذف شد!', () => {
       state.history.push(cloneGameSnapshot(state));
+      state.totalThinkMs = (state.totalThinkMs || 0) + Math.min(thinkMs, 15000);
+      if (thinkMs < 220) state.fastClickCount = (state.fastClickCount || 0) + 1;
       state.matchesThisRound.push({ p1, p2, winner, loser, method: skipped ? 'skip' : 'user' });
       state.eliminationRound[loser] = state.currentRound + 1;
       state.matchLog.push({
@@ -501,6 +852,7 @@
       });
       state.decidedMatches += 1;
       state.pendingIndex += 2;
+      saveProgress();
       step();
     });
   }
@@ -516,6 +868,9 @@
     state.eliminationRound = prev.eliminationRound;
     state.matchLog = prev.matchLog;
     state.decidedMatches = prev.decidedMatches;
+    state.totalThinkMs = prev.totalThinkMs || 0;
+    state.fastClickCount = prev.fastClickCount || 0;
+    saveProgress();
     step();
   }
 
@@ -543,6 +898,7 @@
   // ---------------- rendering: match ----------------
 
   function renderMatch(p1, p2, roundNum, matchNum) {
+    state.matchShownAt = Date.now();
     const pct = Math.round((state.decidedMatches / state.totalMatches) * 100);
     const prof1 = PROF_MAP.get(p1) || {};
     const prof2 = PROF_MAP.get(p2) || {};
@@ -552,6 +908,7 @@
       <div class="topbar">
         <div class="eyebrow">دور ${roundNum} از ${state.roundCount} &middot; مسابقه ${matchNum}</div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="sound-btn" id="homeDuringMatchBtn">← خانه</button>
           <button type="button" class="sound-btn" id="soundToggle">${soundEnabled ? '🔊 صدا روشن' : '🔇 بی‌صدا'}</button>
           <div class="status-pill"><span class="status-dot ${state.mode === 'serious' ? '' : 'local'}"></span>${modeTag}</div>
         </div>
@@ -593,6 +950,10 @@
     document.getElementById('p1').onclick = () => choose(p1, p1, p2, false);
     document.getElementById('p2').onclick = () => choose(p2, p1, p2, false);
     document.getElementById('undoBtn').onclick = undoLastChoice;
+    document.getElementById('homeDuringMatchBtn').onclick = () => {
+      saveProgress();
+      renderStart();
+    };
     document.getElementById('soundToggle').onclick = (ev) => {
       soundEnabled = !soundEnabled;
       localStorage.setItem(LS_SOUND_KEY, soundEnabled ? 'on' : 'off');
@@ -607,19 +968,33 @@
   // ---------------- finish / results ----------------
 
   async function finishGame() {
+    clearProgress();
     playStampSound(true);
     state.eliminationRound[state.champion] = state.roundCount + 1;
 
     let resultInfo;
     if (state.mode === 'serious') {
+      const voterMeta = await loadVoterMeta();
+      const fpHash = await computeDeviceFingerprint();
+      const durationMs = Math.max(0, Date.now() - (state.startedAt || Date.now()));
+      const skippedCount = state.matchLog.filter((m) => m.skipped).length;
       const runRecord = {
         runId: makeUuid(),
         timestamp: new Date().toISOString(),
         champion: state.champion,
         scores: state.eliminationRound,
         matches: state.matchLog,
+        durationMs,
+        totalThinkMs: Math.round(state.totalThinkMs || 0),
+        fastClickCount: state.fastClickCount || 0,
+        skippedCount,
+        clientId: voterMeta.clientId,
+        fpHash,
       };
       resultInfo = await saveSeriousRun(runRecord);
+      if (resultInfo.ok || resultInfo.error === 'already_voted') {
+        await markSeriousVoted(state.champion);
+      }
     } else {
       const cur = await fetchLeaderboard();
       resultInfo = { ok: true, ...cur };
@@ -634,9 +1009,18 @@
 
     if (state.mode === 'serious') {
       if (info.source === 'api') {
-        modeLabel = 'حالت جدی — در دیتاست آنلاین مشترک ثبت شد';
+        modeLabel = 'حالت جدی — در دیتاست آنلاین مشترک ثبت شد ✓';
       } else if (info.source === 'claude') {
         modeLabel = 'حالت جدی — در حافظه مشترک ثبت شد';
+      } else if (info.source === 'api-rejected') {
+        if (info.error === 'too_fast') {
+          modeLabel = 'انتخاب‌ها بیش از حد سریع بود — برای جلوگیری از اسپم، این دور ثبت نشد (می‌تونی با دقت دوباره رأی بدی)';
+        } else if (info.error === 'already_voted') {
+          modeLabel = 'قبلاً رأی جدی تو ثبت شده بود — این دور فقط نمایشی حساب شد';
+        } else {
+          modeLabel = 'خطا در اعتبارسنجی رأی سمت سرور — ثبت نشد';
+        }
+        badgeClass = 'mode-badge warn';
       } else if (info.source === 'local-fallback') {
         modeLabel = 'خطا در اتصال به سرور آنلاین — موقتاً در دیتاست محلی ذخیره شد';
         badgeClass = 'mode-badge warn';
@@ -646,7 +1030,21 @@
     }
 
     const localDs = readLocalDataset();
+    const isOnlineApi = getStorageMode() === 'api';
     const totalRunsText = info.totalRuns ? `(${info.totalRuns} دوره ثبت‌شده)` : '';
+
+    const localToolsHtml = isOnlineApi
+      ? `<details class="local-tools">
+          <summary>ابزارهای دیتای محلی این مرورگر</summary>
+          <div class="dataset-bar">
+            <button type="button" class="btn ghost sm" id="dlJsonBtn" ${localDs.runs.length === 0 ? 'disabled' : ''}>⬇ دانلود دیتاست محلی (JSON)</button>
+            <button type="button" class="btn ghost sm" id="dlMatchesBtn" ${localDs.runs.length === 0 ? 'disabled' : ''}>⬇ دانلود مقایسه‌های محلی (CSV)</button>
+            ${localDs.runs.length > 0 ? '<button type="button" class="btn ghost sm" id="clearLocalBtn">پاک کردن دیتای محلی</button>' : ''}
+          </div>
+        </details>`
+      : `<button type="button" class="btn ghost sm" id="dlJsonBtn" ${localDs.runs.length === 0 ? 'disabled' : ''}>⬇ دانلود دیتاست کامل (JSON)</button>
+         <button type="button" class="btn ghost sm" id="dlMatchesBtn" ${localDs.runs.length === 0 ? 'disabled' : ''}>⬇ دانلود مقایسه‌های جفتی (CSV)</button>
+         ${localDs.runs.length > 0 ? '<button type="button" class="btn ghost sm" id="clearLocalBtn">پاک کردن دیتای محلی</button>' : ''}`;
 
     app.innerHTML = `
       <div class="champion-box">
@@ -668,11 +1066,10 @@
       <div id="leaderboard"></div>
 
       <div class="dataset-bar">
-        <button type="button" class="btn ghost sm" id="dlJsonBtn" ${localDs.runs.length === 0 ? 'disabled' : ''}>⬇ دانلود دیتاست کامل (JSON)</button>
-        <button type="button" class="btn ghost sm" id="dlMatchesBtn" ${localDs.runs.length === 0 ? 'disabled' : ''}>⬇ دانلود مقایسه‌های جفتی (CSV)</button>
         <button type="button" class="btn ghost sm" id="dlLbBtn" ${Object.keys(info.leaderboard || {}).length === 0 ? 'disabled' : ''}>⬇ دانلود جدول رتبه‌بندی (CSV)</button>
-        ${localDs.runs.length > 0 ? '<button type="button" class="btn ghost sm" id="clearLocalBtn">پاک کردن دیتای محلی</button>' : ''}
+        ${!isOnlineApi ? localToolsHtml : ''}
       </div>
+      ${isOnlineApi ? localToolsHtml : ''}
 
       <div class="note">
         دیتاست شامل امتیاز تجمیعی، تعداد بردهای واقعی، تعداد قهرمانی و تک‌تک مقایسه‌های جفتی (برای تحلیل‌های آماری مثل Elo) است.
@@ -729,7 +1126,9 @@
     resetDialog.returnValue = '';
     if (val === 'confirm') {
       localStorage.removeItem(LS_DATASET_KEY);
-      renderLeaderboardTable({});
+      if (getStorageMode() !== 'api') {
+        renderLeaderboardTable({});
+      }
       const dlJson = document.getElementById('dlJsonBtn');
       const dlMatches = document.getElementById('dlMatchesBtn');
       const clearBtn = document.getElementById('clearLocalBtn');
@@ -964,12 +1363,13 @@
       </div>
 
       <div class="btn-row">
-        <button type="button" class="btn" id="playSeriousFromLb">شروع بازی جدی</button>
+        <button type="button" class="btn" id="playSeriousFromLb">${cachedVoterMeta && cachedVoterMeta.hasVoted ? 'شروع بازی سرگرمی' : 'شروع بازی جدی'}</button>
       </div>
     `;
 
     document.getElementById('backHomeBtn').onclick = renderStart;
-    document.getElementById('playSeriousFromLb').onclick = () => newGame('serious');
+    document.getElementById('playSeriousFromLb').onclick = () =>
+      newGame(cachedVoterMeta && cachedVoterMeta.hasVoted ? 'fun' : 'serious');
     document.getElementById('dlJsonBtn').onclick = exportDatasetJson;
     document.getElementById('dlMatchesBtn').onclick = exportMatchesCsv;
     document.getElementById('dlLbBtn').onclick = () => exportLeaderboardCsv(info.leaderboard);
@@ -980,6 +1380,11 @@
 
   async function renderStart() {
     state = null;
+    const voterMeta = await loadVoterMeta();
+    const alreadyVoted = Boolean(voterMeta && voterMeta.hasVoted);
+    // پیش‌محاسبه آرام فینگرپرینت در پس‌زمینه
+    computeDeviceFingerprint().catch(() => {});
+
     const storageMode = getStorageMode();
     const storageLabel =
       storageMode === 'api'
@@ -989,6 +1394,31 @@
         : 'ذخیره محلی + خروجی دیتاست JSON/CSV';
 
     const localDs = readLocalDataset();
+    const savedProgress = readProgress();
+    const showResume = savedProgress && !(savedProgress.mode === 'serious' && alreadyVoted);
+    const resumeHtml = showResume
+      ? `<div class="resume-banner">
+          <div>
+            <strong>بازی ناتمام ذخیره شده است</strong>
+            <span>${savedProgress.mode === 'serious' ? 'حالت جدی' : 'حالت سرگرمی'} &middot; ${savedProgress.decidedMatches} از ${savedProgress.totalMatches} انتخاب</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn sm" id="resumeGameBtn">▶ ادامه بازی قبلی</button>
+            <button type="button" class="btn ghost sm" id="discardGameBtn">شروع از اول</button>
+          </div>
+        </div>`
+      : '';
+
+    const seriousCardHtml = alreadyVoted
+      ? `<div class="mode-card serious is-locked" aria-disabled="true">
+          <div class="locked-pill">✓ رأی جدیت ثبت شده</div>
+          <h3>رتبه‌بندی جدی (ثبت در دیتاست)</h3>
+          <p>هر نفر فقط یک بار می‌تونه در حالت جدی رأی بده${voterMeta.votedChampion ? ` (قهرمان ثبت‌شده‌ی تو: <strong>${escapeHtml(voterMeta.votedChampion)}</strong>)` : ''}. برای بازی دوباره از «فقط برای سرگرمی» استفاده کن!</p>
+        </div>`
+      : `<button type="button" class="mode-card serious" id="serious">
+          <h3>رتبه‌بندی جدی (ثبت در دیتاست)</h3>
+          <p>بر اساس دور حذف امتیاز ثبت می‌شود (دور اول = ۱ تا قهرمانی = ۷) و تک‌تک مقایسه‌های جفتی در دیتاست ذخیره می‌شوند. (هر نفر ۱ بار)</p>
+        </button>`;
 
     app.innerHTML = `
       <div class="topbar">
@@ -1002,30 +1432,38 @@
       <div class="sub">
         در هر مرحله بین دو استاد، محبوب‌تر را انتخاب کن تا قهرمان نهایی از میان <strong>${PROFESSORS.length} استاد</strong> مشخص شود.
       </div>
+      ${resumeHtml}
 
       <div class="mode-grid">
         <button type="button" class="mode-card" id="fun">
           <h3>فقط برای سرگرمی</h3>
           <p>یک دور کامل بازی می‌کنی، افکت حذف اساتید و براکت نهایی را می‌بینی، اما نتیجه‌ای در دیتاست و رتبه‌بندی ثبت نمی‌شود.</p>
         </button>
-        <button type="button" class="mode-card serious" id="serious">
-          <h3>رتبه‌بندی جدی (ثبت در دیتاست)</h3>
-          <p>بر اساس دور حذف امتیاز ثبت می‌شود (دور اول = ۱ تا قهرمانی = ۷) و تک‌تک مقایسه‌های جفتی در دیتاست ذخیره می‌شوند.</p>
-        </button>
+        ${seriousCardHtml}
       </div>
 
       <div class="start-meta">
         <span>تعداد کل اساتید: <strong>${PROFESSORS.length}</strong> &middot; تعداد انتخاب‌ها در هر دور: <strong>${PROFESSORS.length - 1}</strong></span>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="btn ghost sm" id="viewLbBtn">🏆 مشاهده رتبه‌بندی کلی</button>
-          ${localDs.runs.length > 0 ? `<button type="button" class="btn ghost sm" id="startDlJson">⬇ دانلود دیتاست (${localDs.runs.length} دوره)</button>` : ''}
+          ${localDs.runs.length > 0 && storageMode !== 'api' ? `<button type="button" class="btn ghost sm" id="startDlJson">⬇ دانلود دیتاست (${localDs.runs.length} دوره)</button>` : ''}
         </div>
       </div>
     `;
 
     document.getElementById('fun').onclick = () => newGame('fun');
-    document.getElementById('serious').onclick = () => newGame('serious');
+    const seriousBtn = document.getElementById('serious');
+    if (seriousBtn) seriousBtn.onclick = () => newGame('serious');
     document.getElementById('viewLbBtn').onclick = renderLeaderboardView;
+    const resumeBtn = document.getElementById('resumeGameBtn');
+    if (resumeBtn) resumeBtn.onclick = resumeSavedGame;
+    const discardBtn = document.getElementById('discardGameBtn');
+    if (discardBtn) {
+      discardBtn.onclick = () => {
+        clearProgress();
+        renderStart();
+      };
+    }
     const dlBtn = document.getElementById('startDlJson');
     if (dlBtn) dlBtn.onclick = exportDatasetJson;
   }
